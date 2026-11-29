@@ -1,11 +1,13 @@
-import mmap
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+
+import psutil
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
@@ -99,7 +101,7 @@ class TestCloseConfirmation(unittest.TestCase):
         self.assertFalse(self.window.isMinimized())
         self.assertFalse(self.window.already_closed)
 
-    def close_with_temp_cleanup(self, folder, answer=None, *, uncheck_cleanup=False):
+    def close_with_temp_cleanup(self, answer=None, *, uncheck_cleanup=False):
         self.window.tabs = QtWidgets.QTabWidget()
         self.addCleanup(self.window.tabs.deleteLater)
         self.window.consoleWdg = None
@@ -108,8 +110,8 @@ class TestCloseConfirmation(unittest.TestCase):
         event = QtGui.QCloseEvent()
         if answer is not None:
             self.answer_dialog(answer, uncheck_cleanup=uncheck_cleanup)
-        with patch('gpi.mainWindow.GPI_SHDM_PATH', str(folder)), \
-                patch('gpi.functor._shutdown_executor') as stop_workers, \
+        with patch('gpi.functor._shutdown_executor') as stop_workers, \
+                patch.object(self.window, '_schedule_temp_file_cleanup') as schedule, \
                 patch.object(QtWidgets.QMessageBox, 'question',
                              return_value=QtWidgets.QMessageBox.No) as extra_question:
             self.window.closeEvent(event)
@@ -120,59 +122,66 @@ class TestCloseConfirmation(unittest.TestCase):
         else:
             self.assertTrue(event.isAccepted())
             stop_workers.assert_called_once()
+        return schedule
 
-    def test_quit_with_cleanup_removes_files_but_does_not_descend_into_directories(self):
+    def test_quit_with_cleanup_schedules_cleanup(self):
+        schedule = self.close_with_temp_cleanup(QtWidgets.QMessageBox.Yes)
+        self.assertTrue(self.observed['cleanup_checked'])
+        schedule.assert_called_once()
+
+    def test_quit_without_cleanup_does_not_schedule_cleanup(self):
+        self.close_with_temp_cleanup(
+            QtWidgets.QMessageBox.Yes, uncheck_cleanup=True).assert_not_called()
+
+    def test_cancel_quit_with_cleanup_checked_does_not_schedule_cleanup(self):
+        self.close_with_temp_cleanup(QtWidgets.QMessageBox.No).assert_not_called()
+
+    def test_restart_does_not_schedule_cleanup(self):
+        self.window._restart_in_progress = True
+        self.close_with_temp_cleanup().assert_not_called()
+
+
+class TestTempCleanup(unittest.TestCase):
+    def test_cleanup_waits_for_process_to_release_mapped_file(self):
+        helper = Path(__file__).resolve().parents[1] / 'gpi' / 'temp_cleanup.py'
+        holder_code = (
+            'import mmap, sys\n'
+            'with open(sys.argv[1], "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ):\n'
+            '    print("ready", flush=True)\n'
+            '    sys.stdin.readline()\n'
+        )
         with tempfile.TemporaryDirectory() as directory:
-            folder = Path(directory)
-            temp_file = folder / 'memmap'
-            temp_file.touch()
-            nested = folder / 'subdir' / 'file'
+            root = Path(directory)
+            folder = root / 'scratch'
+            folder.mkdir()
+            locked = folder / 'mapped'
+            locked.write_bytes(b'data')
+            nested = folder / 'subdir' / 'keep'
             nested.parent.mkdir()
             nested.touch()
-
-            self.close_with_temp_cleanup(folder, QtWidgets.QMessageBox.Yes)
-
-            self.assertTrue(self.observed['cleanup_checked'])
-            self.assertFalse(temp_file.exists())
+            log_path = root / 'cleanup.log'
+            with subprocess.Popen([sys.executable, '-c', holder_code, str(locked)],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as holder:
+                try:
+                    self.assertEqual(holder.stdout.readline().strip(), 'ready')
+                    started = psutil.Process(holder.pid).create_time()
+                    with subprocess.Popen([sys.executable, str(helper), str(holder.pid),
+                                           str(started), str(folder), str(log_path)]) as cleanup:
+                        try:
+                            with self.assertRaises(subprocess.TimeoutExpired):
+                                cleanup.wait(timeout=1)
+                            self.assertTrue(locked.is_file())
+                            holder.communicate(input='\n', timeout=10)
+                            self.assertEqual(cleanup.wait(timeout=10), 0)
+                        finally:
+                            if cleanup.poll() is None:
+                                cleanup.kill()
+                finally:
+                    if holder.poll() is None:
+                        holder.kill()
+            self.assertFalse(locked.exists())
             self.assertTrue(nested.is_file())
-
-    def test_quit_without_cleanup_keeps_temp_files(self):
-        with tempfile.TemporaryDirectory() as directory:
-            temp_file = Path(directory) / 'memmap'
-            temp_file.touch()
-            self.close_with_temp_cleanup(
-                temp_file.parent, QtWidgets.QMessageBox.Yes, uncheck_cleanup=True)
-            self.assertTrue(temp_file.is_file())
-
-    def test_cancel_quit_with_cleanup_checked_keeps_temp_files(self):
-        with tempfile.TemporaryDirectory() as directory:
-            temp_file = Path(directory) / 'memmap'
-            temp_file.touch()
-            self.close_with_temp_cleanup(temp_file.parent, QtWidgets.QMessageBox.No)
-            self.assertTrue(temp_file.is_file())
-
-    @unittest.skipUnless(sys.platform == 'win32', 'Windows locks mapped files')
-    def test_locked_temp_file_does_not_prevent_cleanup_or_exit(self):
-        with tempfile.TemporaryDirectory() as directory:
-            folder = Path(directory)
-            locked = folder / 'locked'
-            locked.write_bytes(b'data')
-            removable = folder / 'removable'
-            removable.touch()
-            with locked.open('rb') as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ), \
-                    patch.object(QtWidgets.QMessageBox, 'warning') as warning:
-                self.close_with_temp_cleanup(folder, QtWidgets.QMessageBox.Yes)
-                warning.assert_called_once()
-                self.assertTrue(locked.is_file())
-                self.assertFalse(removable.exists())
-
-    def test_restart_does_not_offer_cleanup(self):
-        with tempfile.TemporaryDirectory() as directory:
-            temp_file = Path(directory) / 'memmap'
-            temp_file.touch()
-            self.window._restart_in_progress = True
-            self.close_with_temp_cleanup(temp_file.parent)
-            self.assertTrue(temp_file.is_file())
+            self.assertFalse(log_path.exists())
 
 
 class TestNodeMenu(unittest.TestCase):

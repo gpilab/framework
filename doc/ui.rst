@@ -89,8 +89,9 @@ by default. Click **Yes** to quit and delete the remaining temporary files, or
 uncheck the box first to quit without deleting them. Uncheck it if another GPI
 session is open, since sessions may share the same folder. Clicking **No**
 cancels quitting and leaves the files alone.
-GPI reports files it could not delete, such as files still in use, and exits
-normally. Restarting GPI does not offer cleanup.
+Cleanup runs after the GPI process exits so its open files can be released.
+Any cleanup errors are written to ``temp_cleanup.log`` in the GPI configuration
+folder. Restarting GPI does not offer cleanup.
 
 Keyboard & Mouse Controls
 =========================

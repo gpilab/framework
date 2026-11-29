@@ -24,7 +24,6 @@
 
 
 import os
-import stat
 import sys
 import psutil
 import time
@@ -37,7 +36,7 @@ import traceback
 # gpi
 import gpi
 from gpi import QtCore, QtGui, QtWidgets, VERSION, RELEASE_DATE
-from .config import Config
+from .config import Config, GPI_CONFIG_DIR
 from .theme import apply_gpi_theme, win32_set_dark_titlebar
 
 from .console import Tee
@@ -407,54 +406,21 @@ class MainCanvas(QtWidgets.QMainWindow):
         _shutdown_executor()
 
         if not self._restart_in_progress and self._cleanup_temp_on_exit:
-            self._cleanup_temp_files()
+            self._schedule_temp_file_cleanup()
 
         event.accept()
 
-    def _cleanup_temp_files(self):
-        folder = GPI_SHDM_PATH
-        try:
-            original = os.lstat(folder)
-            if (not stat.S_ISDIR(original.st_mode)
-                    or getattr(original, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-                log.warn(f'Skipping GPI temporary file cleanup: not a regular directory: {folder}')
-                return
-            with os.scandir(folder) as entries:
-                files = [entry.path for entry in entries if entry.is_file(follow_symlinks=False)]
-        except FileNotFoundError:
-            return
-        except OSError as exc:
-            log.warn(f'Could not inspect GPI temporary files in {folder}: {exc}')
-            return
-
-        if not files:
-            return
-
-        try:
-            if not os.path.samestat(original, os.lstat(folder)):
-                raise OSError('The temporary directory changed.')
-        except FileNotFoundError:
-            return
-        except OSError as exc:
-            log.warn(f'Skipping GPI temporary file cleanup in {folder}: {exc}')
-            QtWidgets.QMessageBox.warning(
-                self, 'Temporary File Cleanup', f'Could not clean up {folder}:\n{exc}')
-            return
-
-        skipped = 0
-        for path in files:
-            try:
-                os.unlink(path)
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                skipped += 1
-                log.warn(f'Could not delete GPI temporary file {path}: {exc}')
-        if skipped:
+    def _schedule_temp_file_cleanup(self):
+        helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'temp_cleanup.py')
+        started, _ = QtCore.QProcess.startDetached(sys.executable, [
+            helper, str(os.getpid()), str(self._psutil_process.create_time()), GPI_SHDM_PATH,
+            os.path.join(GPI_CONFIG_DIR, 'temp_cleanup.log'),
+        ])
+        if not started:
+            log.error('Could not start the GPI temporary file cleanup helper.')
             QtWidgets.QMessageBox.warning(
                 self, 'Temporary File Cleanup',
-                f'{skipped} temporary file(s) could not be deleted from:\n{folder}\n\n'
-                'They may still be in use or inaccessible. GPI will exit normally.')
+                'Could not schedule temporary file cleanup. GPI will exit normally.')
 
     def closeCanvasTab(self, index):
         '''Leave at least one tab open.
