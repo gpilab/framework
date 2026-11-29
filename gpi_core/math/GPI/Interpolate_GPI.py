@@ -62,6 +62,7 @@ class Interpolate_GROUP(gpi.GenericWidgetGroup):
         self.db.set_decimals(8)
         self.db.set_singlestep(0.1)
         self.db.set_val(1)
+        self._last_factor = self.db.get_val()
 
         self.sb = gpi.BasicSpinBox()  # length
         self.sb.set_label('length:')
@@ -111,6 +112,9 @@ class Interpolate_GROUP(gpi.GenericWidgetGroup):
 
     # support
     def factChange(self, val):
+        if val == self._last_factor:
+            return
+        self._last_factor = val
         self._val['length'] = int(self._val['in_len']*val)
         self.setLenQuietly(self._val['length'])
         self.valueChanged.emit()
@@ -127,6 +131,7 @@ class Interpolate_GROUP(gpi.GenericWidgetGroup):
     def setFactQuietly(self, val):
         self.db.blockSignals(True)
         self.db.set_val(val)
+        self._last_factor = self.db.get_val()
         self.db.blockSignals(False)
 
     def setLenQuietly(self, val):
@@ -138,6 +143,8 @@ class ExternalNode(gpi.NodeAPI):
     """A node to linearly interpolate in specified directions.
 
     INPUT: input numpy array
+    size: optional array whose shape sets the output lengths, aligned to the
+      trailing input dimensions.
 
     OUTPUT: interpolated data in the specified directions.
 
