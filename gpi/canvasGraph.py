@@ -512,7 +512,6 @@ class GraphWidget(QtWidgets.QGraphicsView):
         # sub-search based on a list of wdg names.
         item = self._library.findNode_byClosestMatch(name, wdg_port_names)
         if item:
-            item.reload()
             log.debug('\tfound')
             return self.newNode_byNodeCatalogItem(item, pos, mapit)
         else:
@@ -522,7 +521,6 @@ class GraphWidget(QtWidgets.QGraphicsView):
         # search the library for a node with given name
         item = self._library.findNode_byKey(key)
         if item:
-            item.reload()
             log.debug('\tfound')
             return self.newNode_byNodeCatalogItem(item, pos, mapit)
         else:
@@ -532,7 +530,6 @@ class GraphWidget(QtWidgets.QGraphicsView):
         # search the library for a node with given name
         item = self._library.findNode_byName(name)
         if item:
-            item.reload()
             log.debug('\tfound')
             return self.newNode_byNodeCatalogItem(item, pos, mapit)
         else:
@@ -541,10 +538,10 @@ class GraphWidget(QtWidgets.QGraphicsView):
     def newNode_byPath(self, path, pos, mapit=False):
         # just try to make a node item, if it loaded then its valid.
         item = NodeCatalogItem(path)
-        item.load()
-        if item.valid():
+        node = self.newNode_byNodeCatalogItem(item, pos, mapit)
+        if node is not None:
             log.debug('\tsuccess')
-            return self.newNode_byNodeCatalogItem(item, pos, mapit)
+            return node
         else:
             log.debug('\titem cannot be loaded')
 

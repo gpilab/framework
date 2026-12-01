@@ -693,24 +693,18 @@ def _run_node_task(module_path, parm_settings, port_data, events,
     try:
         _add_pkg_root_to_syspath(module_path)
 
-        # Sibling helper modules (e.g. a node's own .py imports) are cached in
-        # this worker's sys.modules for the process' whole lifetime (workers
-        # are reused across many compute() calls) -- reload them here so a
-        # node refresh actually picks up edited helper code, not just the
-        # node file itself. Returns True if anything was reloaded, in which
-        # case the node module must be re-exec'd too even if its own mtime
-        # is unchanged (its `from helper import name` bindings would
-        # otherwise still point at the pre-reload objects).
-        from gpi.loader import _reload_node_dependencies, _seed_new_extension_baselines
-        deps_reloaded = _reload_node_dependencies(module_path, '_gpi_node_worker')
+        from gpi.loader import _reload_node_dependencies, _seed_dependency_baselines
+        if _reload_node_dependencies(module_path, '_gpi_node_worker'):
+            # Other cached nodes may also hold old `from helper import name` bindings.
+            _module_cache.clear()
 
         mtime = _os.path.getmtime(module_path)
         cached = _module_cache.get(module_path)
-        if cached is None or cached[0] != mtime or deps_reloaded:
+        if cached is None or cached[0] != mtime:
             spec = importlib.util.spec_from_file_location('_gpi_node_worker', module_path)
             mod  = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
-            _seed_new_extension_baselines(module_path, '_gpi_node_worker')
+            _seed_dependency_baselines(module_path, '_gpi_node_worker')
             _module_cache[module_path] = (mtime, mod)
         mod        = _module_cache[module_path][1]
         node_class = getattr(mod, 'ExternalNode')

@@ -1,5 +1,6 @@
 import importlib
 import importlib.util
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -55,6 +56,52 @@ class TestDependencyReload(unittest.TestCase):
             self.assertTrue(self.loader._reload_node_dependencies(self.node, 'node'))
         self.assertEqual(module.VALUE, 12345)
         self.log.warn.assert_not_called()
+
+    def test_node_refresh_only_reexecutes_edited_helpers(self):
+        helper = self.root / '_gpi_reload_helper.py'
+        helper.write_text('COUNT = globals().get("COUNT", 0) + 1\n', encoding='utf-8')
+        Path(self.node).write_text('from _gpi_reload_helper import COUNT\n', encoding='utf-8')
+        with patch.object(sys, 'path', [str(self.root)] + sys.path):
+            self.assertEqual(self.loader.loadMod(self.node).COUNT, 1)
+            self.assertEqual(self.loader.loadMod(self.node).COUNT, 1)
+            helper.write_text('COUNT = globals().get("COUNT", 0) + 10\n', encoding='utf-8')
+            self.assertEqual(self.loader.loadMod(self.node).COUNT, 11)
+            self.assertEqual(self.loader.loadMod(self.node).COUNT, 11)
+
+    def test_node_refresh_picks_up_same_size_edit_within_one_second(self):
+        helper = self.root / '_gpi_reload_helper.py'
+        helper.write_text('VALUE = 1\n', encoding='utf-8')
+        second = helper.stat().st_mtime_ns // 1_000_000_000 * 1_000_000_000
+        os.utime(helper, ns=(second, second))
+        Path(self.node).write_text('from _gpi_reload_helper import VALUE\n', encoding='utf-8')
+        with patch.object(sys, 'path', [str(self.root)] + sys.path):
+            self.assertEqual(self.loader.loadMod(self.node).VALUE, 1)
+            helper.write_text('VALUE = 2\n', encoding='utf-8')
+            os.utime(helper, ns=(second, second + 500_000_000))
+            self.assertEqual(self.loader.loadMod(self.node).VALUE, 2)
+
+    def test_rebuilt_native_dependency_is_reported_but_not_reloaded(self):
+        name = '_gpi_native_test'
+        path = self.root / (name + importlib.machinery.EXTENSION_SUFFIXES[0])
+        path.touch()
+        module = ModuleType(name)
+        module.__file__ = str(path)
+        module.__spec__ = importlib.util.spec_from_file_location(name, path)
+        Path(self.node).write_text(f'import {name}\n', encoding='utf-8')
+        sys.modules[name] = module
+        self.assertIsNotNone(self.loader.loadMod(self.node))
+        self.log.reset_mock()
+        stat = path.stat()
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+
+        with patch('importlib.reload') as reload:
+            self.assertIsNotNone(self.loader.loadMod(self.node))
+            self.assertIsNotNone(self.loader.loadMod(self.node))
+            reload.assert_not_called()
+        changed_messages = [call.args[0] for call in self.log.info.call_args_list
+                            if 'Compiled extension changed' in call.args[0]]
+        self.assertEqual(len(changed_messages), 1)
+        self.assertIs(sys.modules[name], module)
 
     def test_path_registered_dependency_failure_is_reported(self):
         helper = self.root / 'Broken_GPI.py'

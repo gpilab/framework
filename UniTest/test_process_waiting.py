@@ -14,9 +14,11 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from gpi import QtCore, QtGui, QtWidgets
 from gpi.defines import GPI_APPLOOP, GPI_PROCESS, GPI_THREAD
 from gpi.functor import GPIFunctor, _FutureWatcher
+from gpi.loader import loadMod
 from gpi.node import Node
 from gpi.canvasGraph import GraphWidget
 from gpi.cmd import Commands
+from gpi.spawn_worker import _run_node_task
 from gpi.types.numpy_GPITYPE import NPYarray
 
 
@@ -60,6 +62,12 @@ class TestDeploymentScheduling(unittest.TestCase):
         self.addCleanup(replacement.stop)
         functor.return_value.isRunning.return_value = True
         return self.deploy()
+
+    def test_node_deployment_only_loads_node_module_once(self):
+        with patch('gpi.node.GPIFunctor') as functor, patch('gpi.library.loadMod', wraps=loadMod) as load:
+            functor.return_value.isRunning.return_value = True
+            self.assertIsNotNone(self.deploy())
+        load.assert_called_once_with(self.path)
 
     def test_deleting_running_nodes_allows_new_shepp_logan_to_run(self):
         self.deploy_waiting_node()
@@ -229,6 +237,39 @@ class TestProcessWaiting(unittest.TestCase):
                         watcher.wait(5000)
                         watcher._release()
                         self.app.processEvents()
+
+    def test_worker_updates_all_nodes_that_import_an_edited_helper(self):
+        source = (
+            'from _gpi_worker_reload_helper import COUNT\n'
+            'class ExternalNode:\n'
+            '    def initUI(self): pass\n'
+            '    def compute(self): return COUNT\n'
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            node_dir = root / 'GPI'
+            node_dir.mkdir()
+            first = node_dir / 'First_GPI.py'
+            second = node_dir / 'Second_GPI.py'
+            for path in (first, second):
+                path.write_text(source, encoding='utf-8')
+            helper = root / '_gpi_worker_reload_helper.py'
+            helper.write_text('COUNT = globals().get("COUNT", 0) + 1\n', encoding='utf-8')
+
+            with ProcessPoolExecutor(max_workers=1,
+                                     mp_context=multiprocessing.get_context('spawn')) as executor:
+                def check_node(path, expected):
+                    mode, payload = executor.submit(
+                        _run_node_task, str(path), {}, {}, {}, 1, 'test', 'test', 'test'
+                    ).result(timeout=15)
+                    self.assertEqual(mode, 'direct')
+                    self.assertEqual(pickle.loads(payload), [['retcode', expected]])
+
+                check_node(first, 1)
+                check_node(second, 1)
+                helper.write_text('COUNT = globals().get("COUNT", 0) + 10\n', encoding='utf-8')
+                check_node(first, 11)
+                check_node(second, 11)
 
     def make_functor(self, exec_type):
         node = Mock()

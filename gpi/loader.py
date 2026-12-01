@@ -104,7 +104,8 @@ _last_load_error: str = ''
 # way to force a re-init from pure Python -- track each extension's mtime so
 # GPI_PROCESS can replace its worker interpreter before its next compute.
 # In-process nodes still require a full application restart.
-_extension_mtimes: dict = {}
+_extension_mtimes: dict[str, int] = {}
+_python_dependency_stamps: dict[tuple[str, str], tuple[int, int]] = {}
 
 
 def _scoped_dependency_modules(fullpath, store_name):
@@ -136,31 +137,38 @@ def _scoped_dependency_modules(fullpath, store_name):
     return modules
 
 
-def _seed_new_extension_baselines(fullpath, store_name):
-    """Record a first-seen mtime baseline for any not-yet-tracked extension dep.
+def _is_extension(module, path):
+    return (isinstance(module.__spec__.loader, importlib.machinery.ExtensionFileLoader)
+            or path.lower().endswith(tuple(importlib.machinery.EXTENSION_SUFFIXES)))
 
-    Called right after a node file's own exec_module(), i.e. right after any
-    ``import some_extension`` statements in it have actually run -- this is
-    the earliest point a freshly-imported extension's on-disk mtime is a
-    trustworthy baseline. Without this, a dependency that gets imported for
-    the very first time during THIS loadMod() call would only be seen by
-    _reload_node_dependencies() on the NEXT call (that scan runs BEFORE
-    exec_module), by which point the file may have already changed again --
-    silently swallowing that first change as if it were the original baseline.
-    """
+
+def _file_stamp(path):
+    try:
+        stat = os.stat(path)
+    except OSError as error:
+        log.debug(f'Could not stat node module {path}: {error}')
+        return None
+    return stat.st_mtime_ns, stat.st_size
+
+
+def _seed_dependency_baselines(fullpath, store_name):
+    """Track dependencies first imported during the node's execution."""
     for name, module, module_path in _scoped_dependency_modules(fullpath, store_name):
-        if os.path.splitext(module_path)[1].lower() not in importlib.machinery.EXTENSION_SUFFIXES:
+        if _is_extension(module, module_path):
+            if module_path not in _extension_mtimes:
+                stamp = _file_stamp(module_path)
+                if stamp is not None:
+                    _extension_mtimes[module_path] = stamp[0]
             continue
-        if module_path in _extension_mtimes:
-            continue
-        try:
-            _extension_mtimes[module_path] = os.path.getmtime(module_path)
-        except OSError:
-            continue
+        key = name, module_path
+        if key not in _python_dependency_stamps:
+            stamp = _file_stamp(module_path)
+            if stamp is not None:
+                _python_dependency_stamps[key] = stamp
 
 
 def _reload_node_dependencies(fullpath, store_name):
-    """Reload Python helpers beside a node before executing the node file.
+    """Reload changed Python helpers beside a node before executing the node file.
 
     Returns True if any dependency module was actually reloaded, so callers
     can force a re-exec of the node file itself even when its own mtime is
@@ -172,14 +180,14 @@ def _reload_node_dependencies(fullpath, store_name):
 
     reloaded_any = False
     for name, module, module_path in modules:
+        stamp = _file_stamp(module_path)
         # Compiled extensions can't be hot-reloaded at all (see the
         # _extension_mtimes comment above) -- warn once per real change
         # instead of silently pretending the reload worked.
-        if os.path.splitext(module_path)[1].lower() in importlib.machinery.EXTENSION_SUFFIXES:
-            try:
-                mtime = os.path.getmtime(module_path)
-            except OSError:
+        if _is_extension(module, module_path):
+            if stamp is None:
                 continue
+            mtime = stamp[0]
             prev = _extension_mtimes.get(module_path)
             _extension_mtimes[module_path] = mtime
             if prev is not None and mtime != prev:
@@ -189,13 +197,28 @@ def _reload_node_dependencies(fullpath, store_name):
                     'in-process nodes still require a GPI restart.')
             continue
 
+        key = name, module_path
+        previous = _python_dependency_stamps.get(key)
+        if stamp is not None and stamp == previous:
+            continue
+
         try:
-            if name == os.path.splitext(module_path)[0]:
+            loader = module.__spec__.loader
+            if (isinstance(loader, importlib.machinery.SourceFileLoader)
+                    and stamp is not None and previous is not None
+                    and stamp[0] // 1_000_000_000 == previous[0] // 1_000_000_000
+                    and stamp[1] == previous[1]):
+                # Timestamp-based bytecode can't see a same-size edit within one second.
+                code = compile(loader.get_data(module_path), module_path, 'exec', dont_inherit=True)
+                exec(code, vars(module))
+            elif name == os.path.splitext(module_path)[0]:
                 # loadMod() registers filesystem paths, which importlib.reload()
                 # cannot rediscover through Python's module-name finders.
-                module.__spec__.loader.exec_module(module)
+                loader.exec_module(module)
             else:
                 importlib.reload(module)
+            if stamp is not None:
+                _python_dependency_stamps[key] = stamp
             reloaded_any = True
         except Exception:
             log.warn('Could not reload node dependency \'' + str(name) + '\':\n'
@@ -247,10 +270,10 @@ def loadMod(fullpath):
         sys.modules[store_name] = mod   # register before exec so circular imports work
         _reload_node_dependencies(fullpath, store_name)
         spec.loader.exec_module(mod)
-        # Catches any extension a node imports for the first time in THIS
-        # call, before its mtime can go stale by the next reload (see
-        # _seed_new_extension_baselines() docstring).
-        _seed_new_extension_baselines(fullpath, store_name)
+        stamp = _file_stamp(fullpath)
+        if stamp is not None:
+            _python_dependency_stamps[store_name, os.path.abspath(fullpath)] = stamp
+        _seed_dependency_baselines(fullpath, store_name)
     except Exception:
         _last_load_error = traceback.format_exc()
         log.error(str(fullpath)+' module failed to load in loadMod with:\n' + _last_load_error)

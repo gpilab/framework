@@ -212,6 +212,11 @@ All canvas shortcuts are configurable via **File → Settings → Shortcuts**. T
 
 To change a shortcut, go to **File → Settings → Shortcuts**, click the field next to the action, and press the new key combination.
 
+**Reload Node** picks up Python edits but does not reload compiled pybind11 extensions in the GPI application.
+For `GPI_PROCESS` nodes, keep native imports used only for computation inside `compute()` or a helper called by it, so the rebuilt extension can load in a fresh worker.
+If GPI itself has already imported the extension (for example, through a module-level import or `initUI()`), save your network and close GPI before rebuilding it, then reopen GPI.
+On Windows, a loaded `.pyd` can remain locked until its process exits.
+
 ---
 
 ### Settings
